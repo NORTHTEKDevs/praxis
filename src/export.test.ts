@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { slugify, buildSkillMd, buildImplMjs, skillHash, syncSkills } from './export.ts'
 import { SkillStore } from './store.ts'
 import { Praxis } from './praxis.ts'
@@ -51,16 +52,34 @@ describe('export pure functions', () => {
     assert.ok(md.includes('assert(run("x") === true)'))
   })
 
-  test('buildSkillMd stale variant: STALE prefix + quarantined status', () => {
+  test('buildSkillMd stale variant: STALE prefix + quarantined status, no live-proof claim', () => {
     const md = buildSkillMd(mkSkill({ status: 'quarantined' }))
     assert.match(md, /description: "\[STALE - failed re-verify\] /)
     assert.match(md, /status: quarantined/)
+    assert.doesNotMatch(md, /Proven skill from praxis, verified by executed acceptance test/)
+    assert.doesNotMatch(md, /Passed in the praxis sandbox/)
+    assert.match(md, /not\*\* currently proven|NOT currently proven|not currently proven/i)
   })
 
   test('buildImplMjs wraps the function body', () => {
     const mjs = buildImplMjs(mkSkill())
     assert.ok(mjs.includes('export default function run(input'))
     assert.ok(mjs.includes('return input.length > 0'))
+  })
+
+  test('buildImplMjs quarantined skill refuses to execute', () => {
+    const mjs = buildImplMjs(mkSkill({ status: 'quarantined' }))
+    assert.match(mjs, /refusing to execute/)
+    assert.doesNotMatch(mjs, /return input\.length > 0/)
+  })
+
+  test('buildImplMjs bundles sub-skill bodies and a default call dispatcher', () => {
+    const mjs = buildImplMjs(mkSkill({ implementation: 'return call("double", input) + 1' }), {
+      subImpls: { double: 'return input * 2' },
+    })
+    assert.ok(mjs.includes('__bundledCall'))
+    assert.ok(mjs.includes('return input * 2'))
+    assert.ok(mjs.includes('return call("double", input) + 1'))
   })
 
   test('skillHash: stable, changes when implementation changes', () => {
@@ -163,6 +182,127 @@ describe('syncSkills', () => {
     writeFileSync(join(dir, '.praxis-manifest.json'), '{{{ not json')
     const res = syncSkills(p, { dir })
     assert.deepEqual({ exported: res.exported, updated: res.updated }, { exported: 0, updated: 0 })
+    p.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('exported leaf impl.mjs runs standalone in Node', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'praxis-sync-leaf-'))
+    const p = px()
+    await p.remember({
+      name: 'double',
+      interface: '(n)->n',
+      implementation: 'return input * 2',
+      acceptanceTest: 'assert(run(2) === 4); assert(run(3) === 6)',
+      task: 'double a number',
+    })
+    syncSkills(p, { dir })
+    const mod = await import(pathToFileURL(join(dir, 'praxis-double', 'impl.mjs')).href)
+    assert.equal(mod.default(4), 8)
+    p.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('exported composed impl.mjs runs standalone, including multi-level composition', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'praxis-sync-comp-'))
+    const p = px()
+    const leaf = await p.remember({
+      name: 'celsius to fahrenheit',
+      interface: '(n)->n',
+      implementation: 'return input * 9/5 + 32',
+      acceptanceTest: 'assert(run(0) === 32); assert(run(100) === 212)',
+      task: 'convert celsius to fahrenheit',
+    })
+    assert.equal(leaf.status, 'verified')
+    const mid = await p.remember({
+      name: 'fahrenheit label',
+      interface: '(n)->s',
+      implementation: 'return call("celsius to fahrenheit", input) + "F"',
+      acceptanceTest: 'assert(run(0) === "32F"); assert(run(100) === "212F")',
+      task: 'label fahrenheit from celsius',
+    })
+    assert.equal(mid.status, 'verified')
+    const top = await p.remember({
+      name: 'fahrenheit shout',
+      interface: '(n)->s',
+      implementation: 'return call("fahrenheit label", input) + "!"',
+      acceptanceTest: 'assert(run(0) === "32F!"); assert(run(100) === "212F!")',
+      task: 'shout fahrenheit label from celsius',
+    })
+    assert.equal(top.status, 'verified')
+
+    const res = syncSkills(p, { dir })
+    assert.equal(res.exported, 3)
+    assert.equal(res.failed.length, 0)
+
+    const midMd = readFileSync(join(dir, 'praxis-fahrenheit-label', 'SKILL.md'), 'utf8')
+    assert.match(midMd, /## Dependencies/)
+    assert.match(midMd, /celsius to fahrenheit/)
+    const topMd = readFileSync(join(dir, 'praxis-fahrenheit-shout', 'SKILL.md'), 'utf8')
+    assert.match(topMd, /## Dependencies/)
+    assert.match(topMd, /fahrenheit label/)
+    assert.match(topMd, /celsius to fahrenheit/)
+
+    const midMod = await import(pathToFileURL(join(dir, 'praxis-fahrenheit-label', 'impl.mjs')).href)
+    assert.equal(midMod.default(0), '32F')
+    assert.equal(midMod.default(100), '212F')
+    // caller override still wins
+    assert.equal(midMod.default(0, () => 1), '1F')
+
+    const topMod = await import(pathToFileURL(join(dir, 'praxis-fahrenheit-shout', 'impl.mjs')).href)
+    assert.equal(topMod.default(0), '32F!')
+    assert.equal(topMod.default(100), '212F!')
+
+    p.store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  test('reinforce failure then sync without prune writes a fail-safe stale export', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'praxis-sync-stale-'))
+    const p = px()
+    const r = (await p.remember({
+      name: 'double',
+      interface: '(n)->n',
+      implementation: 'return input * 2',
+      acceptanceTest: 'assert(run(2) === 4); assert(run(3) === 6)',
+      task: 'double a number',
+    })) as { status: string; id?: string }
+    assert.equal(r.status, 'verified')
+    const id = r.id!
+    syncSkills(p, { dir })
+    const verifiedHash = skillHash(p.store.get(id)!)
+
+    const broken = p.store.get(id)!
+    broken.implementation = 'return input * 3'
+    p.store.update(broken)
+    const after = await p.reinforce(id, 'failure')
+    assert.equal(after?.status, 'quarantined')
+
+    const st = syncSkills(p, { dir })
+    assert.equal(st.staled, 1)
+
+    const md = readFileSync(join(dir, 'praxis-double', 'SKILL.md'), 'utf8')
+    const impl = readFileSync(join(dir, 'praxis-double', 'impl.mjs'), 'utf8')
+    const man = JSON.parse(readFileSync(join(dir, '.praxis-manifest.json'), 'utf8')) as {
+      skills: Record<string, { hash: string; status: string }>
+    }
+    const mdHash = /^ {2}hash: ([0-9a-f]{12})$/m.exec(md)?.[1]
+    const currentHash = skillHash(p.store.get(id)!)
+
+    assert.match(md, /STALE - failed re-verify/)
+    assert.match(md, /status: quarantined/)
+    assert.doesNotMatch(md, /Proven skill from praxis, verified by executed acceptance test/)
+    assert.doesNotMatch(md, /Passed in the praxis sandbox/)
+    assert.equal(mdHash, currentHash)
+    assert.notEqual(currentHash, verifiedHash)
+    assert.equal(man.skills[id].hash, mdHash)
+    assert.equal(man.skills[id].status, 'quarantined')
+    assert.match(impl, /refusing to execute/)
+    assert.doesNotMatch(impl, /return input \* 3/)
+
+    const mod = await import(pathToFileURL(join(dir, 'praxis-double', 'impl.mjs')).href)
+    assert.throws(() => mod.default(2), /quarantined|refusing to execute/)
+
     p.store.close()
     rmSync(dir, { recursive: true, force: true })
   })
