@@ -6,9 +6,22 @@
 
 A 40-task synthetic stream in two arms (`negatives_on` / `negatives_off`):
 
-- **head** (5 base patterns x 4 passes): repeated work. First occurrence learns a skill; later occurrences are solved by retrieving the existing one. Demonstrates capability reuse + sublinear library growth (dedup folds variants).
-- **tail** (20 unique tasks): a realistic long tail that grows the library linearly. Shown and acknowledged.
+- **head** (5 base patterns x 4 passes): repeated work. First occurrence learns a skill; later occurrences are solved by retrieving the existing one. Demonstrates capability reuse + sublinear library growth (dedup folds variants). Expected: 5 verified skills after the 20 head tasks.
+- **tail** (20 unique tasks): a realistic long tail that grows the library linearly. Shown and acknowledged. Expected: 25 verified skills after head + tail.
 - **repeat-error delta**: with `negatives_on`, a recorded failure is surfaced before a retry; with `negatives_off` it is not.
+
+## Reuse criterion (and a HashingEmbedder caveat)
+
+A task counts as **reuse** only when `recall` returns a skill whose `provenance.task` equals the current task **and** executing that skill on a probe input produces the expected output. A non-empty recall list is **not** reuse.
+
+The bench uses the deterministic `HashingEmbedder`. Cosine similarity is greater than 0 whenever two strings share any token, including short function words such as `"a"` in `"reverse a string"` and `"double a number"`. Treating any recalled skill as a successful reuse therefore collapsed the library after the first stored skill (`libraryAfterHead: 1`, `totalAfterTail: 2`). The match-and-solve check above is what keeps the synthetic curves honest.
+
+Assumptions / limitations:
+
+- The stream, probes, and expected outputs are author-designed. This is an existence proof, not a general-performance claim.
+- Task identity is the exact `task` string stored at `remember` time. A paraphrased query would not count as a match here.
+- Probe checks use one input per task; they are a sanity check that the recalled skill still solves the work, not a full re-verification.
+- `HashingEmbedder` is lexical, not semantic. Real embedders will change retrieval ranking; they should not change the reuse *definition*.
 
 ## Curves (written to `results.json` / `results.csv`)
 

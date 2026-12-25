@@ -20,6 +20,22 @@ describe('praxis benchmark (synthetic)', () => {
     assert.ok(Date.now() - start < 60_000, 'bench exceeded the 60s CI budget')
   })
 
+  test('library cannot collapse to 1-2 skills: head learns 5 patterns, tail grows linearly', async () => {
+    const off = await runBench('off')
+    // 5 base patterns, none of which solve each other
+    assert.equal(off.libraryAfterHead, 5, `libraryAfterHead=${off.libraryAfterHead} (collapsed reuse would leave 1)`)
+    // 20 unique tail tasks must each be learned; a false-reuse collapse would stall near 2
+    assert.equal(off.totalAfterTail, 25, `totalAfterTail=${off.totalAfterTail}`)
+    assert.ok(off.reuseRateHead >= 0.8, `reuseRateHead=${off.reuseRateHead}`)
+    // first occurrence of each head pattern is a learn, not a reuse
+    const firstPass = off.steps.filter((s) => s.phase === 'head' && s.task <= 5)
+    assert.equal(firstPass.length, 5)
+    assert.ok(firstPass.every((s) => s.reused === false), 'first pass over unseen patterns must learn')
+    // later head passes should reuse the matching skill
+    const laterHead = off.steps.filter((s) => s.phase === 'head' && s.task > 5)
+    assert.ok(laterHead.filter((s) => s.reused).length >= 12, `later head reuses=${laterHead.filter((s) => s.reused).length}`)
+  })
+
   test('benchmark README labels itself SYNTHETIC near the top', () => {
     const txt = readFileSync(new URL('../bench/README.md', import.meta.url), 'utf8')
     assert.match(txt.slice(0, 400), /SYNTHETIC/)

@@ -1,6 +1,6 @@
 {
   "name": "@northtek/praxis",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Verified skill accumulation for AI agents - your agent proves it can do something, then remembers that it can. MCP server.",
   "license": "MIT",

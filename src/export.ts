@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { ingestLedger, type IngestResult } from './flywheel.ts'
 import type { Skill } from './skill.ts'
 import type { Praxis } from './praxis.ts'
+import { parseCalls, resolveComposition } from './composition.ts'
 
 export function slugify(name: string): string {
   const s = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48)
@@ -24,18 +25,110 @@ function yamlQuote(text: string): string {
   return `"${text.replace(/\s+/g, ' ').trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
-export function buildImplMjs(s: Skill): string {
-  return `// praxis skill ${s.id} v${s.version} - proven implementation (function body over \`input\`).
-// Composed sub-skill calls (call("name", x)) need the praxis runtime: use the run_skill MCP tool.
-export default function run(input, call = () => { throw new Error('sub-skills need praxis run_skill') }) {
+export interface BundledDep {
+  name: string
+  id: string
+}
+
+export interface ImplExportOpts {
+  // name -> implementation body for every verified transitive sub-skill. Bundled into
+  // impl.mjs so a composed skill can run in plain Node without the praxis runtime.
+  subImpls?: Record<string, string>
+  maxDepth?: number
+}
+
+const STALE_RUN_ERROR =
+  'praxis skill is quarantined (failed re-verification or left the verified hot set); refusing to execute'
+
+export function buildImplMjs(s: Skill, opts: ImplExportOpts = {}): string {
+  // Fail closed: a stale/quarantined export must not silently run leftover (possibly
+  // broken) code. Marketplace pilots import impl.mjs directly, so refusal has to live
+  // in the module itself.
+  if (s.status !== 'verified') {
+    return `// praxis skill ${s.id} v${s.version} - STALE / quarantined. Do not execute.
+export default function run() {
+  throw new Error(${JSON.stringify(`${STALE_RUN_ERROR} (id: ${s.id})`)})
+}
+`
+  }
+
+  const subImpls = opts.subImpls ?? {}
+  const subNames = Object.keys(subImpls)
+  if (subNames.length === 0) {
+    return `// praxis skill ${s.id} v${s.version} - proven implementation (function body over \`input\`).
+export default function run(input, call = () => { throw new Error('this exported skill has no bundled sub-skills') }) {
+${s.implementation}
+}
+`
+  }
+
+  const maxDepth = opts.maxDepth ?? 5
+  // Bundle verified transitive sub-skill bodies and wire a default call() dispatcher so
+  // `import run from './impl.mjs'; run(input)` works outside praxis. Callers may still
+  // pass their own `call` as the second argument to override dispatch.
+  return `// praxis skill ${s.id} v${s.version} - proven composed implementation (function body over \`input\`).
+// Bundled verified sub-skills: ${subNames.map((n) => JSON.stringify(n)).join(', ')}.
+// Standalone: default call() dispatches into the bundled bodies. Pass a custom call to override.
+const __subImpls = ${JSON.stringify(subImpls)}
+const __subFns = Object.create(null)
+let __depth = 0
+const __maxDepth = ${maxDepth}
+function __bundledCall(name, inp) {
+  if (!Object.prototype.hasOwnProperty.call(__subImpls, name)) throw new Error('unknown sub-skill: ' + name)
+  if (__depth >= __maxDepth) throw new Error('max composition depth exceeded')
+  if (!__subFns[name]) __subFns[name] = new Function('input', 'call', __subImpls[name])
+  __depth++
+  try { return __subFns[name](inp, __bundledCall) } finally { __depth-- }
+}
+export default function run(input, call = __bundledCall) {
+  __depth = 0
 ${s.implementation}
 }
 `
 }
 
-export function buildSkillMd(s: Skill): string {
+export function buildSkillMd(s: Skill, opts: { deps?: BundledDep[] } = {}): string {
   const stale = s.status !== 'verified'
-  const desc = `${stale ? '[STALE - failed re-verify] ' : ''}USE WHEN ${s.provenance.task || s.name}. Proven skill from praxis, verified by executed acceptance test.`
+  const desc = stale
+    ? `[STALE - failed re-verify] USE WHEN ${s.provenance.task || s.name}. This export is quarantined and is not a current proof.`
+    : `USE WHEN ${s.provenance.task || s.name}. Proven skill from praxis, verified by executed acceptance test.`
+  const deps = opts.deps ?? []
+  const depSection =
+    !stale && deps.length
+      ? `\n## Dependencies\n\nVerified sub-skills bundled into [impl.mjs](impl.mjs) for standalone execution:\n\n${deps
+          .map((d) => `- \`${d.name}\` (id: ${d.id})`)
+          .join('\n')}\n`
+      : ''
+  const runSection = stale
+    ? `## Run it
+
+This skill is quarantined. [impl.mjs](impl.mjs) refuses to execute. Re-derive and re-prove before use.
+`
+    : `## Run it
+
+Preferred: call the praxis MCP tool \`run_skill\` with \`{"id": "${s.id}", "input": ...}\` - sandboxed, composed sub-skills resolved. Standalone: import [impl.mjs](impl.mjs)${deps.length ? ' (sub-skill implementations are bundled)' : ''}.
+`
+  const proofSection = stale
+    ? `## Proof
+
+This skill is **not** currently proven. A previous acceptance test is retained for diagnosis only:
+
+\`\`\`js
+${s.acceptanceTest}
+\`\`\`
+
+Re-derive, re-verify, and re-sync before trusting this export.
+`
+    : `## Proof
+
+Passed in the praxis sandbox:
+
+\`\`\`js
+${s.acceptanceTest}
+\`\`\`
+
+If it fails for you: praxis MCP tool \`reinforce\` \`{"id":"${s.id}","outcome":"failure"}\` - praxis re-runs the test and quarantines a now-broken skill (next sync marks this file stale).
+`
   return `---
 name: ${slugify(s.name)}
 description: ${yamlQuote(desc)}
@@ -51,21 +144,9 @@ praxis:
 ${s.provenance.task || s.name}
 
 Interface: \`${s.interface}\`
-${stale ? '\n**This skill FAILED re-verification. Do not trust it; re-derive and re-prove.**\n' : ''}
-## Run it
-
-Preferred: call the praxis MCP tool \`run_skill\` with \`{"id": "${s.id}", "input": ...}\` - sandboxed, composed sub-skills resolved. Standalone reference: [impl.mjs](impl.mjs).
-
-## Proof
-
-Passed in the praxis sandbox:
-
-\`\`\`js
-${s.acceptanceTest}
-\`\`\`
-
-If it fails for you: praxis MCP tool \`reinforce\` \`{"id":"${s.id}","outcome":"failure"}\` - praxis re-runs the test and quarantines a now-broken skill (next sync marks this file stale).
-`
+${stale ? '\n**This skill FAILED re-verification. Do not trust it; re-derive and re-prove.**\n' : ''}${depSection}
+${runSection}
+${proofSection}`
 }
 
 interface ManifestEntry {
@@ -132,6 +213,24 @@ function tombstoneSkill(id: string, entry: ManifestEntry): Skill {
   }
 }
 
+function resolveExportBundle(
+  px: Praxis,
+  s: Skill,
+): { subImpls: Record<string, string>; deps: BundledDep[] } {
+  if (s.status !== 'verified' || parseCalls(s.implementation).length === 0) {
+    return { subImpls: {}, deps: [] }
+  }
+  const comp = resolveComposition(px.store, s.implementation, s.capabilities, px.maxDepth)
+  if (!comp.ok) throw new Error(comp.reason ?? 'composition unresolved')
+  const deps: BundledDep[] = []
+  for (const name of Object.keys(comp.subImpls)) {
+    const sub = px.store.findVerifiedByName(name)
+    if (!sub) throw new Error(`unknown or unverified sub-skill: ${name}`)
+    deps.push({ name, id: sub.id })
+  }
+  return { subImpls: comp.subImpls, deps }
+}
+
 export interface SyncResult {
   exported: number
   updated: number
@@ -151,25 +250,46 @@ export function syncSkills(px: Praxis, opts: { dir: string; prune?: boolean }): 
   const eligible = px.store.listVerifiedHot() // pinned skills are always hot (retier invariant)
   const taken = new Set(Object.values(manifest.skills).map((e) => e.dir))
 
-  const writeSkill = (s: Skill, entryDir: string) => {
+  const renderSkill = (s: Skill) => {
+    const bundle = resolveExportBundle(px, s)
+    return {
+      md: buildSkillMd(s, { deps: bundle.deps }),
+      impl: buildImplMjs(s, { subImpls: bundle.subImpls, maxDepth: px.maxDepth }),
+    }
+  }
+
+  const writeRendered = (entryDir: string, rendered: { md: string; impl: string }) => {
     const d = join(opts.dir, entryDir)
     mkdirSync(d, { recursive: true })
-    writeFileSync(join(d, 'SKILL.md'), buildSkillMd(s))
-    writeFileSync(join(d, 'impl.mjs'), buildImplMjs(s))
+    writeFileSync(join(d, 'SKILL.md'), rendered.md)
+    writeFileSync(join(d, 'impl.mjs'), rendered.impl)
+  }
+
+  const filesMatch = (entryDir: string, rendered: { md: string; impl: string }) => {
+    try {
+      return (
+        readFileSync(join(opts.dir, entryDir, 'SKILL.md'), 'utf8') === rendered.md &&
+        readFileSync(join(opts.dir, entryDir, 'impl.mjs'), 'utf8') === rendered.impl
+      )
+    } catch {
+      return false
+    }
   }
 
   for (const s of eligible) {
     const prev = manifest.skills[s.id]
     try {
+      const rendered = renderSkill(s)
       if (!prev) {
         let dirName = slugify(s.name)
         if (taken.has(dirName)) dirName = `${dirName}-${s.id.replace(/-/g, '').slice(0, 6)}`
         taken.add(dirName)
-        writeSkill(s, dirName)
+        writeRendered(dirName, rendered)
         manifest.skills[s.id] = { dir: dirName, hash: skillHash(s), status: s.status, exportedAt: Date.now() }
         res.exported++
-      } else if (prev.hash !== skillHash(s) || prev.status !== s.status) {
-        writeSkill(s, prev.dir)
+      } else if (prev.hash !== skillHash(s) || prev.status !== s.status || !filesMatch(prev.dir, rendered)) {
+        // filesMatch catches bundled sub-skill body changes that do not alter the parent hash
+        writeRendered(prev.dir, rendered)
         manifest.skills[s.id] = { ...prev, hash: skillHash(s), status: s.status, exportedAt: Date.now() }
         res.updated++
       }
@@ -190,8 +310,9 @@ export function syncSkills(px: Praxis, opts: { dir: string; prune?: boolean }): 
         const s = px.store.get(id) ?? tombstoneSkill(id, entry)
         // whatever the reason for leaving the export set (quarantined, demoted, deleted),
         // the exported file must stop claiming a live proof
-        writeSkill({ ...s, status: 'quarantined' }, entry.dir)
-        manifest.skills[id] = { ...entry, status: 'quarantined' }
+        const stale = { ...s, status: 'quarantined' as const }
+        writeRendered(entry.dir, renderSkill(stale))
+        manifest.skills[id] = { ...entry, hash: skillHash(stale), status: 'quarantined', exportedAt: Date.now() }
         res.staled++
       }
     } catch (e) {
